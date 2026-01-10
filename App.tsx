@@ -22,6 +22,9 @@ import SettingsView from './components/SettingsView';
 import OnboardingOverlay from './components/OnboardingOverlay';
 import GuidedTour from './components/GuidedTour';
 import Auth from './components/Auth';
+import LandingPage from './components/LandingPage';
+import PWAInstallPrompt from './components/PWAInstallPrompt';
+import TermsAndConditions from './components/TermsAndConditions';
 import { supabase } from './lib/supabase';
 
 const App: React.FC = () => {
@@ -49,12 +52,23 @@ const App: React.FC = () => {
   const [isFullScreen, setIsFullScreen] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [activeTour, setActiveTour] = useState<string | null>(null);
+  const [tourStateLoaded, setTourStateLoaded] = useState(false);
+  const [showTerms, setShowTerms] = useState(false);
+  const [theme, setTheme] = useState<'light' | 'dark'>('light');
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      if (session) {
-        fetchInitialData(session.user.id);
+    if (theme === 'dark') {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data: { session: initialSession } }) => {
+      setSession(initialSession);
+      if (initialSession) {
+        fetchInitialData(initialSession.user.id, initialSession.user.email);
       } else {
         setLoading(false);
       }
@@ -63,7 +77,7 @@ const App: React.FC = () => {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       setSession(session);
       if (session) {
-        fetchInitialData(session.user.id);
+        fetchInitialData(session.user.id, session.user.email);
       } else {
         setLoading(false);
       }
@@ -72,7 +86,7 @@ const App: React.FC = () => {
     return () => subscription.unsubscribe();
   }, []);
 
-  const fetchInitialData = async (userId: string) => {
+  const fetchInitialData = async (userId: string, userEmail?: string) => {
     setLoading(true);
     try {
       // 1. Fetch Profile
@@ -89,9 +103,15 @@ const App: React.FC = () => {
             name: profileData.full_name,
             age: profileData.age,
             educationLevel: profileData.education_level,
-            email: session?.user?.email
+            email: userEmail || profileData.email,
+            termsAccepted: profileData.terms_accepted
           }
         }));
+
+        // Check if user has accepted terms
+        if (!profileData.terms_accepted) {
+          setShowTerms(true);
+        }
       } else {
         // No profile? Show onboarding
         setShowOnboarding(true);
@@ -113,6 +133,9 @@ const App: React.FC = () => {
           tourState: settingsData.tour_state as Record<string, boolean> || {}
         }));
       }
+
+      // Mark tour state as loaded after settings are fetched
+      setTourStateLoaded(true);
 
       // 3. Fetch Subjects & Topics
       const { data: subjectsData } = await supabase
@@ -154,6 +177,74 @@ const App: React.FC = () => {
   };
 
   useEffect(() => {
+    if (!session || state.subjects.length === 0) return;
+
+    const savedSession = localStorage.getItem('activeFocusSession');
+    if (savedSession) {
+      try {
+        const data = JSON.parse(savedSession);
+        const subject = state.subjects.find(s => s.id === data.subjectId);
+        const topic = subject?.topics.find(t => t.id === data.topicId);
+
+        if (subject && topic) {
+          const now = Date.now();
+          const drift = Math.floor((now - data.timestamp) / 1000);
+
+          let updatedSeconds = data.seconds;
+          let updatedPauseSeconds = data.pauseSeconds;
+          let updatedPhaseTimeLeft = data.phaseTimeLeft;
+          let updatedPhase = data.phase;
+
+          if (!data.isPaused) {
+            if (data.mode === 'free') {
+              updatedSeconds += drift;
+            } else {
+              let remainingDrift = drift;
+              let currentPhase = data.phase;
+              let timeLeft = data.phaseTimeLeft;
+
+              while (remainingDrift > 0) {
+                if (remainingDrift < timeLeft) {
+                  timeLeft -= remainingDrift;
+                  remainingDrift = 0;
+                } else {
+                  remainingDrift -= timeLeft;
+                  currentPhase = currentPhase === 'study' ? 'break' : 'study';
+                  timeLeft = (currentPhase === 'study' ? state.intervalConfig.studyMinutes : state.intervalConfig.breakMinutes) * 60;
+                }
+              }
+              updatedSeconds += drift;
+              updatedPhase = currentPhase;
+              updatedPhaseTimeLeft = timeLeft;
+            }
+          } else if (data.isBreakActive) {
+            updatedPauseSeconds += drift;
+          }
+
+          setState(prev => ({
+            ...prev,
+            view: 'focus',
+            activeSubjectId: data.subjectId,
+            activeTopicId: data.topicId,
+            restoredSession: {
+              ...data,
+              seconds: updatedSeconds,
+              pauseSeconds: updatedPauseSeconds,
+              phase: updatedPhase,
+              phaseTimeLeft: updatedPhaseTimeLeft
+            }
+          }));
+        } else {
+          localStorage.removeItem('activeFocusSession');
+        }
+      } catch (e) {
+        console.error("Error restoring session", e);
+        localStorage.removeItem('activeFocusSession');
+      }
+    }
+  }, [session, state.subjects, state.intervalConfig]);
+
+  useEffect(() => {
     const handleFullScreenChange = () => {
       setIsFullScreen(!!document.fullscreenElement);
     };
@@ -162,22 +253,44 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!session) return;
+    if (!session || showOnboarding || !tourStateLoaded) return;
+
     const tourKey = `tour_${state.view}`;
     const alreadySeen = state.tourState[tourKey];
-    const onboardingSeen = !showOnboarding;
 
-    if (onboardingSeen && !alreadySeen && !showOnboarding) {
+    // Only show tour if not already seen, onboarding is not active, and tour state is loaded
+    if (!alreadySeen && !showOnboarding && tourStateLoaded) {
       const timer = setTimeout(() => {
         setActiveTour(state.view);
       }, 500);
       return () => clearTimeout(timer);
     }
-  }, [state.view, showOnboarding, session, state.tourState]);
+  }, [state.view, showOnboarding, session, state.tourState, tourStateLoaded]);
 
   const handleFinishOnboarding = () => {
     setShowOnboarding(false);
     if (session) fetchInitialData(session.user.id);
+  };
+
+  const handleAcceptTerms = async () => {
+    if (!session?.user?.id) return;
+
+    // Update profile in database
+    await supabase
+      .from('profiles')
+      .update({ terms_accepted: true })
+      .eq('id', session.user.id);
+
+    // Update local state
+    setState(prev => ({
+      ...prev,
+      userProfile: {
+        ...prev.userProfile!,
+        termsAccepted: true
+      }
+    }));
+
+    setShowTerms(false);
   };
 
   const handleFinishTour = async (tourName: string) => {
@@ -185,7 +298,12 @@ const App: React.FC = () => {
     const newTourState = { ...state.tourState, [tourKey]: true };
     setState(prev => ({ ...prev, tourState: newTourState }));
     setActiveTour(null);
-    await supabase.from('user_settings').update({ tour_state: newTourState }).eq('user_id', session.user.id);
+    if (session?.user?.id) {
+      await supabase.from('user_settings').upsert({
+        user_id: session.user.id,
+        tour_state: newTourState
+      });
+    }
   };
 
   const toggleFullScreen = () => {
@@ -228,13 +346,15 @@ const App: React.FC = () => {
   };
 
   const startSession = (subjectId: string, topicId: string, mode: SessionMode, config?: IntervalConfig) => {
+    localStorage.removeItem('activeFocusSession');
     setState(prev => ({
       ...prev,
       view: 'focus',
       activeSubjectId: subjectId,
       activeTopicId: topicId,
       intervalConfig: config || prev.intervalConfig,
-      lastSession: { mode, subjectId, topicId }
+      lastSession: { mode, subjectId, topicId },
+      restoredSession: undefined
     }));
   };
 
@@ -395,8 +515,12 @@ const App: React.FC = () => {
               setState(prev => ({ ...prev, timerStyle: s }));
               await supabase.from('user_settings').update({ timer_style: s }).eq('user_id', session.user.id);
             }}
-            onCancel={() => navigateTo('dashboard')}
+            onCancel={() => {
+              setState(prev => ({ ...prev, restoredSession: undefined }));
+              navigateTo('dashboard');
+            }}
             onAutoSave={handleAutoSave}
+            restoredSession={state.restoredSession}
           />
         );
       case 'summary':
@@ -422,6 +546,8 @@ const App: React.FC = () => {
               setState(prev => ({ ...prev, intervalPresets: p }));
               await supabase.from('user_settings').update({ interval_presets: p }).eq('user_id', session.user.id);
             }}
+            theme={theme}
+            onThemeChange={setTheme}
           />
         );
       default:
@@ -441,11 +567,15 @@ const App: React.FC = () => {
   }
 
   if (!session) {
-    return <Auth onSuccess={() => { }} />;
+    return <LandingPage onAuthSuccess={() => { }} />;
   }
 
   return (
-    <div className="relative h-screen w-full flex flex-col md:flex-row overflow-hidden bg-slate-50/50">
+    <div className="relative h-screen w-full flex flex-col md:flex-row overflow-hidden bg-slate-50/50 dark:bg-slate-900/50 dark:text-slate-200 transition-colors duration-300">
+      <AnimatePresence>
+        {showTerms && <TermsAndConditions onAccept={handleAcceptTerms} />}
+      </AnimatePresence>
+
       <AnimatePresence>
         {showOnboarding && <OnboardingOverlay onComplete={handleFinishOnboarding} />}
       </AnimatePresence>
@@ -472,6 +602,9 @@ const App: React.FC = () => {
       </nav>
 
       <main className="flex-1 overflow-hidden relative min-h-0">
+        <div className="absolute top-4 right-4 z-[100]">
+          <PWAInstallPrompt />
+        </div>
         <AnimatePresence mode="wait">
           <motion.div
             key={state.view}
